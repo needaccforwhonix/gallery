@@ -163,15 +163,22 @@ fun SectionedModelSelectionScreen(
   // Handle system's edge swipe.
   BackHandler { navigateUp() }
 
-  // Run the download checks Try it asked for, one after another.
-  LaunchedEffect(uiState.gateRequest) {
-    val request = uiState.gateRequest ?: return@LaunchedEffect
+  val runDownloadGates: (ModelSelectionGateRequest) -> Unit = { request ->
     gates.runAll(
       memoryCheckModel = request.memoryCheckModel,
       modelsToDownload = request.modelsToDownload,
       onPassed = { viewModel.onGatesPassed(request) },
       onAborted = { viewModel.onGatesAborted(request) },
     )
+  }
+
+  // Run the download checks Try it asked for, one after another.
+  LaunchedEffect(uiState.gateRequest) {
+    val request = uiState.gateRequest
+    if (request == null) {
+      return@LaunchedEffect
+    }
+    runDownloadGates(request)
   }
 
   // When Hugging Face refuses a download the user started, prompt for the missing access and retry.
@@ -346,10 +353,15 @@ fun SectionedModelSelectionContent(
               ) { candidate ->
                 ModelRadioItem(
                   model = candidate.model,
-                  // Only main models can carry the task's "Best overall" badge.
+                  // Main models are offered for the task: they can carry its "Best overall" badge
+                  // and show only the optional components targeted at it. Supplementary (speech)
+                  // models aren't tied to a task.
                   task =
-                    if (sectionState.section.target == ModelSelectionTarget.MAIN_MODEL) task
-                    else null,
+                    when (sectionState.section.target) {
+                      ModelSelectionTarget.MAIN_MODEL -> task
+                      ModelSelectionTarget.ASR_MODEL,
+                      ModelSelectionTarget.TTS_MODEL -> null
+                    },
                   downloadStatus = candidate.downloadStatus,
                   selected = candidate.isSelected,
                   selectable = candidate.isSelectable,

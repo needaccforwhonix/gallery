@@ -21,14 +21,15 @@ import android.util.Log
 import com.google.ai.edge.gallery.agent.sessions.LlmSessionManager
 import com.google.ai.edge.gallery.agent.sessions.SessionConfig
 import com.google.ai.edge.gallery.agent.sessions.generateSessionId
-import com.google.ai.edge.gallery.data.Model
 import com.google.ai.edge.gallery.runtime.runtimeHelper
 import com.google.ai.edge.gallery.skills.SkillsProvider
+import com.google.ai.edge.gallery.tools.SensitiveDataGuard
 import com.google.ai.edge.gallery.tools.ToolDispatcher
 import com.google.ai.edge.gallery.tools.ToolExecutionContext
 import com.google.ai.edge.gallery.tools.ToolsProvider
 import com.google.ai.edge.litertlm.Contents
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.ProducerScope
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.onFailure
@@ -38,8 +39,12 @@ import kotlinx.coroutines.flow.callbackFlow
 private const val TAG = "AGDefaultAgentRuntimeExecutor"
 
 /**
- * Default implementation of [AgentRuntimeExecutor] orchestrating context assembly, execution
- * context injection, LiteRT-LM inference turns, and event streaming.
+ * Default implementation of [AgentRuntimeExecutor] that binds [ToolExecutionContext] onto
+ * [ToolDispatcher], delegates single-turn generation to [LlmSessionManager.generateResponse], and
+ * adapts its callbacks into a cold [Flow] of [AgentEvent]s.
+ *
+ * Does not implement an outer agent loop; multi-step tool-calling loops only occur when supported
+ * natively by the underlying model runtime.
  *
  * This implementation is thread-safe and lock-free. Internal session state such as the active model
  * and tool execution context is encapsulated within an immutable structure managed by an atomic
@@ -61,6 +66,7 @@ open class DefaultAgentRuntimeExecutor(
 
   /** Active session state for the current conversation. */
   private data class ActiveSession(
+    val sessionId: String,
     val sessionConfig: SessionConfig,
     val toolExecutionContext: ToolExecutionContext,
   )
@@ -71,6 +77,34 @@ open class DefaultAgentRuntimeExecutor(
   override val activeSessionId: String?
     get() = llmSessionManager.activeSessionId
 
+  /**
+   * Creates the [ToolExecutionContext] for the conversation [sessionId] that is being (re)created.
+   *
+   * Re-creating the active conversation (e.g. after a stopped response or a system prompt change)
+   * keeps its [SensitiveDataGuard], because the seeded history still holds whatever sensitive data
+   * was read. A different conversation gets a new guard; if it is seeded with history of unknown
+   * origin (e.g. a restored conversation), that history is treated as possibly holding sensitive
+   * data.
+   *
+   * Some callers re-create the conversation without an action channel; the previous one is kept
+   * then, so that tools can still show progress and ask the user for permission.
+   */
+  private fun toolExecutionContextFor(
+    sessionId: String,
+    config: AgentRuntimeConfig,
+  ): ToolExecutionContext {
+    val previous = activeSession.get()
+    val previousContext = previous?.toolExecutionContext
+    val isSameConversation = previous?.sessionId == sessionId
+    return ToolExecutionContext(
+      taskId = config.taskId,
+      actionChannel = config.actionChannel ?: previousContext?.actionChannel,
+      sensitiveDataGuard =
+        previousContext?.sensitiveDataGuard?.takeIf { isSameConversation }
+          ?: SensitiveDataGuard(hasSensitiveDataInContext = config.initialMessages.isNotEmpty()),
+    )
+  }
+
   override suspend fun initialize(
     context: Context,
     config: AgentRuntimeConfig,
@@ -80,8 +114,7 @@ open class DefaultAgentRuntimeExecutor(
       config.sessionId.ifEmpty { llmSessionManager.activeSessionId ?: generateSessionId() }
     val effectiveSystemInstruction =
       if (!config.systemInstruction.isNullOrEmpty()) Contents.of(config.systemInstruction) else null
-    val executionContext =
-      ToolExecutionContext(taskId = config.taskId, actionChannel = config.actionChannel)
+    val executionContext = toolExecutionContextFor(sessionId = effectiveSessionId, config = config)
 
     val sessionConfig =
       SessionConfig(
@@ -95,7 +128,11 @@ open class DefaultAgentRuntimeExecutor(
       )
 
     activeSession.set(
-      ActiveSession(sessionConfig = sessionConfig, toolExecutionContext = executionContext)
+      ActiveSession(
+        sessionId = effectiveSessionId,
+        sessionConfig = sessionConfig,
+        toolExecutionContext = executionContext,
+      )
     )
 
     toolDispatcher.setupExecutionContext(
@@ -103,38 +140,38 @@ open class DefaultAgentRuntimeExecutor(
       context = executionContext,
     )
 
-    val wasModelInitialized =
-      config.model.initStatusFlow.value is Model.InitializationStatus.Initialized
+    // Load the runtime without a conversation, then create the conversation exactly once through
+    // the session manager so that it owns the session config from the start.
+    val loadError =
+      config.model.runtimeHelper.loadModel(
+        context = context,
+        model = config.model,
+        taskId = config.taskId,
+        supportImage = config.supportImage,
+        supportAudio = config.supportAudio,
+        onProgress = onDone,
+      )
+    if (loadError != null) {
+      Log.e(TAG, "Failed to load model '${config.model.name}': $loadError")
+      onDone(loadError)
+      return
+    }
 
-    config.model.runtimeHelper.initialize(
-      context = context,
-      model = config.model,
-      taskId = config.taskId,
-      supportImage = config.supportImage,
-      supportAudio = config.supportAudio,
-      onDone = { error ->
-        if (
-          !wasModelInitialized &&
-            config.model.initStatusFlow.value is Model.InitializationStatus.Initialized
-        ) {
-          llmSessionManager.setSessionConfig(sessionId = effectiveSessionId, config = sessionConfig)
-        }
-        onDone(error)
-      },
-      systemInstruction = effectiveSystemInstruction,
-      tools = toolsProvider.getLiteRtToolProviders(),
-      enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
-      initialMessages = config.initialMessages,
-    )
-
-    if (wasModelInitialized) {
+    try {
       llmSessionManager.resetSession(
         sessionId = effectiveSessionId,
         config = sessionConfig,
         initialMessages = config.initialMessages,
         enableConversationConstrainedDecoding = config.enableConversationConstrainedDecoding,
       )
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.e(TAG, "Failed to create the conversation for session $effectiveSessionId", e)
+      onDone(e.message ?: "Failed to create the conversation.")
+      return
     }
+    onDone("")
   }
 
   private fun ProducerScope<AgentEvent>.emitEvent(event: AgentEvent) {
@@ -251,8 +288,7 @@ open class DefaultAgentRuntimeExecutor(
   override suspend fun resetSession(config: AgentRuntimeConfig) {
     val effectiveSessionId =
       config.sessionId.ifEmpty { llmSessionManager.activeSessionId ?: generateSessionId() }
-    val executionContext =
-      ToolExecutionContext(taskId = config.taskId, actionChannel = config.actionChannel)
+    val executionContext = toolExecutionContextFor(sessionId = effectiveSessionId, config = config)
 
     val effectiveSystemInstruction =
       if (!config.systemInstruction.isNullOrEmpty()) Contents.of(config.systemInstruction) else null
@@ -268,7 +304,11 @@ open class DefaultAgentRuntimeExecutor(
       )
 
     activeSession.set(
-      ActiveSession(sessionConfig = sessionConfig, toolExecutionContext = executionContext)
+      ActiveSession(
+        sessionId = effectiveSessionId,
+        sessionConfig = sessionConfig,
+        toolExecutionContext = executionContext,
+      )
     )
 
     toolDispatcher.setupExecutionContext(
